@@ -1,0 +1,746 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut 
+} from 'firebase/auth';
+import { 
+  getFirestore, collection, addDoc, getDocs, deleteDoc, doc, query, orderBy, onSnapshot
+} from 'firebase/firestore';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, Legend, ResponsiveContainer,
+  PieChart, Pie, Cell, LineChart, Line
+} from 'recharts';
+import { 
+  Calculator, LayoutDashboard, History, Settings, Save, Download, 
+  TrendingUp, TrendingDown, DollarSign, Package, Truck, Megaphone, 
+  AlertTriangle, CheckCircle, Info, Moon, Sun, Search, Trash2, LogOut, FileText
+} from 'lucide-react';
+
+// Firebase Configuration (Environment provided)
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {
+  // Fallback for local testing if needed, though strictly we should rely on environment
+  projectId: "dummy-project" 
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'zeelman-pl-app';
+
+// Theme Constants
+const COLORS = {
+  gold: '#D4AF37',
+  goldDark: '#AA8C2C',
+  bgDark: '#0B0C10',
+  cardDark: '#1F2833',
+  textLight: '#E0E6ED',
+  textMuted: '#9CA3AF',
+  success: '#10B981',
+  danger: '#EF4444',
+  warning: '#F59E0B'
+};
+
+const PIE_COLORS = ['#D4AF37', '#EF4444', '#3B82F6', '#10B981', '#8B5CF6'];
+
+const DEFAULT_FORM_STATE = {
+  // Product Info
+  productName: 'Sample Product',
+  productCategory: 'Electronics',
+  costPrice: 1500,
+  sellingPrice: 3500,
+  quantitySold: 100, // Total Orders
+  stockQuantity: 500,
+  
+  // Marketing
+  fbAds: 15000,
+  tiktokAds: 5000,
+  googleAds: 0,
+  influencerCost: 0,
+
+  // Shipping & Returns
+  deliveryCharges: 250,
+  packagingCost: 50,
+  codCharges: 50, // Per delivered item
+  returnDeliveryCharges: 150,
+  failedRatio: 5, // %
+  returnRatio: 15, // %
+
+  // Platform & Tax
+  darazFee: 0,
+  shopifyFee: 2900, // Monthly or apportioned
+  maintenanceCost: 1000,
+  gatewayCharges: 1.5, // % of revenue
+  taxPercent: 0, // %
+};
+
+const calculateMetrics = (inputs) => {
+  const v = (val) => Number(val) || 0;
+
+  // 1. Base Quantities
+  const totalOrders = v(inputs.quantitySold);
+  const failedRatio = v(inputs.failedRatio) / 100;
+  const returnRatio = v(inputs.returnRatio) / 100;
+  
+  const failedOrders = totalOrders * failedRatio;
+  const returnedOrders = totalOrders * returnRatio;
+  const deliveredOrders = totalOrders - failedOrders - returnedOrders;
+
+  // 2. Revenue & COGS
+  const grossRevenue = deliveredOrders * v(inputs.sellingPrice);
+  // COGS: We assume cost is incurred for all dispatched items, but returns might go back to stock.
+  // For pure P&L, usually COGS is based on sold goods. We'll use delivered for COGS, 
+  // but track return handling as a separate loss if needed. Let's use delivered for COGS.
+  const cogs = deliveredOrders * v(inputs.costPrice);
+
+  // 3. Marketing
+  const totalAds = v(inputs.fbAds) + v(inputs.tiktokAds) + v(inputs.googleAds) + v(inputs.influencerCost);
+
+  // 4. Shipping & Operations
+  // Shipping paid on ALL outgoing orders
+  const outgoingShipping = totalOrders * v(inputs.deliveryCharges);
+  // Return shipping paid on returned orders
+  const returnShipping = returnedOrders * v(inputs.returnDeliveryCharges);
+  const totalShipping = outgoingShipping + returnShipping;
+  
+  const totalPackaging = totalOrders * v(inputs.packagingCost);
+  const totalCod = deliveredOrders * v(inputs.codCharges);
+
+  // 5. Platform & Taxes
+  const revenueBasedGatewayFee = grossRevenue * (v(inputs.gatewayCharges) / 100);
+  const fixedPlatformFees = v(inputs.darazFee) + v(inputs.shopifyFee) + v(inputs.maintenanceCost);
+  const totalPlatformFees = fixedPlatformFees + revenueBasedGatewayFee;
+  
+  const taxAmount = grossRevenue * (v(inputs.taxPercent) / 100);
+
+  // 6. Totals
+  const totalExpenses = cogs + totalAds + totalShipping + totalPackaging + totalCod + totalPlatformFees + taxAmount;
+  const netProfit = grossRevenue - totalExpenses;
+
+  // 7. Ratios & Advanced Metrics
+  const roi = totalExpenses > 0 ? (netProfit / totalExpenses) * 100 : 0;
+  const cpa = totalOrders > 0 ? totalAds / totalOrders : 0;
+  const profitPerOrder = deliveredOrders > 0 ? netProfit / deliveredOrders : 0;
+  const margin = grossRevenue > 0 ? (netProfit / grossRevenue) * 100 : 0;
+
+  // Return Impact Analysis (How much money was lost due to returns/failed)
+  const lostRevenue = (failedOrders + returnedOrders) * v(inputs.sellingPrice);
+  const lostShipping = (failedOrders * v(inputs.deliveryCharges)) + returnShipping;
+  const lostPackaging = (failedOrders + returnedOrders) * v(inputs.packagingCost);
+  const totalReturnLoss = lostShipping + lostPackaging; // Direct sunk costs
+
+  return {
+    deliveredOrders, failedOrders, returnedOrders,
+    grossRevenue, cogs, totalAds, totalShipping, totalPackaging, totalCod, totalPlatformFees, taxAmount,
+    totalExpenses, netProfit, roi, cpa, profitPerOrder, margin,
+    totalReturnLoss, lostRevenue
+  };
+};
+
+const generateInsights = (metrics, inputs) => {
+  const insights = [];
+  const v = (val) => Number(val) || 0;
+
+  // Profitability
+  if (metrics.netProfit < 0) {
+    insights.push({ type: 'danger', icon: AlertTriangle, text: 'CRITICAL: You are operating at a net loss. Immediate action required to reduce costs or increase prices.' });
+  } else if (metrics.margin < 10) {
+    insights.push({ type: 'warning', icon: Info, text: 'Profit margins are extremely tight (<10%). Consider increasing the selling price by 5-10%.' });
+  } else if (metrics.roi > 30) {
+    insights.push({ type: 'success', icon: TrendingUp, text: `Excellent ROI (${metrics.roi.toFixed(1)}%). Consider scaling your winning ad campaigns cautiously.` });
+  }
+
+  // Marketing
+  if (inputs.quantitySold > 0 && metrics.cpa > (v(inputs.sellingPrice) - v(inputs.costPrice)) * 0.5) {
+    insights.push({ type: 'warning', icon: Megaphone, text: `High CPA (PKR ${metrics.cpa.toFixed(0)}). Ad spend is eating more than 50% of your gross margin. Optimize targeting.` });
+  }
+
+  // Returns & Logistics
+  const totalReturnRatio = v(inputs.failedRatio) + v(inputs.returnRatio);
+  if (totalReturnRatio > 20) {
+    insights.push({ type: 'danger', icon: Truck, text: `High Return/Failed Ratio (${totalReturnRatio}%). Sunk costs are PKR ${metrics.totalReturnLoss.toLocaleString()}. Verify customer addresses and product quality.` });
+  }
+
+  // Platform
+  if (metrics.totalPlatformFees > metrics.netProfit && metrics.netProfit > 0) {
+    insights.push({ type: 'warning', icon: Package, text: 'Platform fees are higher than your net profit. Review subscription costs or payment gateway alternatives.' });
+  }
+
+  return insights;
+};
+
+// --- UI Components ---
+
+const formatCurrency = (val) => new Intl.NumberFormat('en-PK', { style: 'currency', currency: 'PKR', maximumFractionDigits: 0 }).format(val);
+
+const InputField = ({ label, name, value, onChange, type = "number", suffix = "", prefix="" }) => (
+  <div className="flex flex-col space-y-1 mb-4">
+    <label className="text-sm font-medium text-gray-300">{label}</label>
+    <div className="relative">
+      {prefix && <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none text-gray-400">{prefix}</div>}
+      <input
+        type={type}
+        name={name}
+        value={value}
+        onChange={onChange}
+        className={`w-full bg-[#111827] border border-gray-700 rounded-lg py-2 ${prefix ? 'pl-8' : 'pl-3'} ${suffix ? 'pr-8' : 'pr-3'} text-white focus:outline-none focus:ring-2 focus:ring-[#D4AF37] focus:border-transparent transition-all`}
+      />
+      {suffix && <div className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none text-gray-400">{suffix}</div>}
+    </div>
+  </div>
+);
+
+const SummaryCard = ({ title, value, subtext, icon: Icon, trend }) => (
+  <div className="bg-[#1F2833] border border-white/5 rounded-xl p-5 shadow-lg relative overflow-hidden group">
+    <div className="absolute -right-4 -top-4 opacity-10 group-hover:opacity-20 transition-opacity">
+      <Icon size={100} color={COLORS.gold} />
+    </div>
+    <div className="flex justify-between items-start relative z-10">
+      <div>
+        <p className="text-gray-400 text-sm font-medium mb-1">{title}</p>
+        <h3 className={`text-2xl font-bold ${trend === 'down' ? 'text-red-400' : trend === 'up' ? 'text-emerald-400' : 'text-white'}`}>
+          {value}
+        </h3>
+        {subtext && <p className="text-xs text-gray-500 mt-2">{subtext}</p>}
+      </div>
+      <div className="p-3 bg-[#0B0C10] rounded-lg border border-gray-800">
+        <Icon size={20} className="text-[#D4AF37]" />
+      </div>
+    </div>
+  </div>
+);
+
+const Toast = ({ message, type, onClose }) => {
+  if (!message) return null;
+  const bg = type === 'success' ? 'bg-emerald-500' : type === 'error' ? 'bg-red-500' : 'bg-blue-500';
+  return (
+    <div className="fixed bottom-4 right-4 z-50 animate-bounce">
+      <div className={`${bg} text-white px-6 py-3 rounded-lg shadow-lg flex items-center gap-3`}>
+        {type === 'success' ? <CheckCircle size={20} /> : <Info size={20} />}
+        <span>{message}</span>
+        <button onClick={onClose} className="ml-4 hover:opacity-75">&times;</button>
+      </div>
+    </div>
+  );
+};
+
+// --- Main Application ---
+export default function ZeelmanApp() {
+  const [user, setUser] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState('dashboard'); // dashboard, history
+  
+  // App State
+  const [formData, setFormData] = useState(DEFAULT_FORM_STATE);
+  const [metrics, setMetrics] = useState({});
+  const [insights, setInsights] = useState([]);
+  const [savedHistory, setSavedHistory] = useState([]);
+  const [toast, setToast] = useState({ msg: '', type: '' });
+
+  const showToast = (msg, type = 'success') => {
+    setToast({ msg, type });
+    setTimeout(() => setToast({ msg: '', type: '' }), 3000);
+  };
+
+  // 1. Firebase Auth Initialization (Strict adherence to rules)
+  useEffect(() => {
+    let unsubscribe;
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth error:", error);
+        setLoading(false);
+      }
+    };
+
+    initAuth();
+
+    unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+      setLoading(false);
+    });
+
+    return () => {
+      if (unsubscribe) unsubscribe();
+    };
+  }, []);
+
+  // 2. Fetch History when user changes
+  useEffect(() => {
+    if (!user) {
+      setSavedHistory([]);
+      return;
+    }
+
+    const historyRef = collection(db, 'artifacts', appId, 'users', user.uid, 'calculations');
+    const q = query(historyRef, orderBy('createdAt', 'desc'));
+
+    const unsubscribeDB = onSnapshot(q, 
+      (snapshot) => {
+        const h = [];
+        snapshot.forEach((doc) => h.push({ id: doc.id, ...doc.data() }));
+        setSavedHistory(h);
+      },
+      (error) => {
+        console.error("Firestore error:", error);
+        showToast("Error loading history", "error");
+      }
+    );
+
+    return () => unsubscribeDB();
+  }, [user]);
+
+  // 3. Real-time Calculations Engine
+  useEffect(() => {
+    const calcResults = calculateMetrics(formData);
+    setMetrics(calcResults);
+    setInsights(generateInsights(calcResults, formData));
+  }, [formData]);
+
+
+  // Handlers
+  const handleInputChange = (e) => {
+    const { name, value } = e.target;
+    setFormData(prev => ({
+      ...prev,
+      [name]: name === 'productName' || name === 'productCategory' ? value : Number(value) || 0
+    }));
+  };
+
+  const handleSaveCalculation = async () => {
+    if (!user) return;
+    try {
+      const docData = {
+        ...formData,
+        metrics, // Save computed metrics too for easy history display
+        createdAt: new Date().toISOString()
+      };
+      
+      const historyRef = collection(db, 'artifacts', appId, 'users', user.uid, 'calculations');
+      await addDoc(historyRef, docData);
+      showToast('Calculation saved successfully!');
+    } catch (error) {
+      console.error("Save error:", error);
+      showToast('Failed to save calculation', 'error');
+    }
+  };
+
+  const handleDeleteHistory = async (id) => {
+    if (!user) return;
+    try {
+      await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'calculations', id));
+      showToast('Record deleted.');
+    } catch (error) {
+      showToast('Failed to delete', 'error');
+    }
+  };
+
+  const loadFromHistory = (data) => {
+    const { metrics, createdAt, id, ...rest } = data;
+    setFormData(rest);
+    setActiveTab('dashboard');
+    showToast('Loaded from history');
+  };
+
+  const exportToCSV = () => {
+    // Basic CSV export
+    const headers = ['Metric', 'Value'];
+    const rows = [
+      ['Product Name', formData.productName],
+      ['Gross Revenue', metrics.grossRevenue],
+      ['Total Expenses', metrics.totalExpenses],
+      ['Net Profit', metrics.netProfit],
+      ['ROI %', metrics.roi.toFixed(2)],
+      ['CPA', metrics.cpa.toFixed(2)],
+      ['Return Loss', metrics.totalReturnLoss]
+    ];
+    
+    const csvContent = "data:text/csv;charset=utf-8," 
+      + headers.join(",") + "\n" 
+      + rows.map(e => e.join(",")).join("\n");
+      
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `zeelman_report_${formData.productName}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handlePrint = () => {
+    window.print();
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#0B0C10] flex items-center justify-center text-[#D4AF37]">
+        <div className="animate-spin rounded-full h-16 w-16 border-t-2 border-b-2 border-[#D4AF37]"></div>
+      </div>
+    );
+  }
+
+  // --- View Components ---
+
+  const renderDashboard = () => (
+    <div className="space-y-6">
+      {/* Top Action Bar */}
+      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-[#1F2833] p-4 rounded-xl border border-white/5 no-print">
+        <h2 className="text-xl font-bold text-white flex items-center gap-2">
+          <Calculator className="text-[#D4AF37]" /> Calculator Engine
+        </h2>
+        <div className="flex gap-2 w-full sm:w-auto">
+          <button onClick={handleSaveCalculation} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-[#D4AF37]/10 text-[#D4AF37] hover:bg-[#D4AF37]/20 px-4 py-2 rounded-lg transition-colors border border-[#D4AF37]/30">
+            <Save size={18} /> Save
+          </button>
+          <button onClick={exportToCSV} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-gray-800 text-white hover:bg-gray-700 px-4 py-2 rounded-lg transition-colors border border-gray-600">
+            <Download size={18} /> CSV
+          </button>
+          <button onClick={handlePrint} className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-gray-800 text-white hover:bg-gray-700 px-4 py-2 rounded-lg transition-colors border border-gray-600">
+            <FileText size={18} /> PDF/Print
+          </button>
+        </div>
+      </div>
+
+      {/* Main Grid: Form vs Results */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        
+        {/* LEFT COLUMN: Input Forms */}
+        <div className="lg:col-span-5 space-y-6 no-print">
+          
+          {/* Card: Product Info */}
+          <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg">
+            <h3 className="text-[#D4AF37] font-semibold mb-4 flex items-center gap-2 border-b border-white/10 pb-2">
+              <Package size={18} /> Product Details
+            </h3>
+            <div className="grid grid-cols-2 gap-4">
+              <InputField label="Product Name" name="productName" type="text" value={formData.productName} onChange={handleInputChange} />
+              <InputField label="Category" name="productCategory" type="text" value={formData.productCategory} onChange={handleInputChange} />
+              <InputField label="Cost Price" name="costPrice" value={formData.costPrice} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Selling Price" name="sellingPrice" value={formData.sellingPrice} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Total Orders" name="quantitySold" value={formData.quantitySold} onChange={handleInputChange} />
+              <InputField label="Current Stock" name="stockQuantity" value={formData.stockQuantity} onChange={handleInputChange} />
+            </div>
+          </div>
+
+          {/* Card: Marketing */}
+          <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg">
+            <h3 className="text-[#D4AF37] font-semibold mb-4 flex items-center gap-2 border-b border-white/10 pb-2">
+              <Megaphone size={18} /> Marketing & Ads
+            </h3>
+            <div className="grid grid-cols-2 gap-4">
+              <InputField label="Facebook Ads" name="fbAds" value={formData.fbAds} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="TikTok Ads" name="tiktokAds" value={formData.tiktokAds} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Google Ads" name="googleAds" value={formData.googleAds} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Influencer" name="influencerCost" value={formData.influencerCost} onChange={handleInputChange} prefix="Rs" />
+            </div>
+          </div>
+
+          {/* Card: Logistics */}
+          <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg">
+            <h3 className="text-[#D4AF37] font-semibold mb-4 flex items-center gap-2 border-b border-white/10 pb-2">
+              <Truck size={18} /> Logistics & Returns
+            </h3>
+            <div className="grid grid-cols-2 gap-4">
+              <InputField label="Delivery Charge" name="deliveryCharges" value={formData.deliveryCharges} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Return Charge" name="returnDeliveryCharges" value={formData.returnDeliveryCharges} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Packaging Cost" name="packagingCost" value={formData.packagingCost} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="COD Charge" name="codCharges" value={formData.codCharges} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Return Ratio" name="returnRatio" value={formData.returnRatio} onChange={handleInputChange} suffix="%" />
+              <InputField label="Failed (RTO)" name="failedRatio" value={formData.failedRatio} onChange={handleInputChange} suffix="%" />
+            </div>
+          </div>
+
+          {/* Card: Platform */}
+          <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg">
+            <h3 className="text-[#D4AF37] font-semibold mb-4 flex items-center gap-2 border-b border-white/10 pb-2">
+              <Settings size={18} /> Platform & Fees
+            </h3>
+            <div className="grid grid-cols-2 gap-4">
+              <InputField label="Daraz Fee" name="darazFee" value={formData.darazFee} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Shopify Fee" name="shopifyFee" value={formData.shopifyFee} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Maintenance" name="maintenanceCost" value={formData.maintenanceCost} onChange={handleInputChange} prefix="Rs" />
+              <InputField label="Payment Gateway" name="gatewayCharges" value={formData.gatewayCharges} onChange={handleInputChange} suffix="%" />
+              <InputField label="Tax / VAT" name="taxPercent" value={formData.taxPercent} onChange={handleInputChange} suffix="%" />
+            </div>
+          </div>
+
+        </div>
+
+        {/* RIGHT COLUMN: Results & Analytics */}
+        <div className="lg:col-span-7 space-y-6">
+          
+          {/* Key Metric Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 print-grid">
+            <SummaryCard 
+              title="Net Profit" 
+              value={formatCurrency(metrics.netProfit)} 
+              icon={metrics.netProfit >= 0 ? TrendingUp : TrendingDown}
+              trend={metrics.netProfit >= 0 ? 'up' : 'down'}
+              subtext={`Margin: ${metrics.margin?.toFixed(1)}%`}
+            />
+            <SummaryCard 
+              title="Gross Revenue" 
+              value={formatCurrency(metrics.grossRevenue)} 
+              icon={DollarSign}
+              subtext={`From ${Math.round(metrics.deliveredOrders || 0)} delivered orders`}
+            />
+            <SummaryCard 
+              title="Total Expenses" 
+              value={formatCurrency(metrics.totalExpenses)} 
+              icon={Calculator}
+              trend="down"
+              subtext="Including COGS, Ads, Shipping & Fees"
+            />
+            <SummaryCard 
+              title="Return & RTO Loss" 
+              value={formatCurrency(metrics.totalReturnLoss)} 
+              icon={Truck}
+              trend="down"
+              subtext={`Sunk cost from ${Math.round((metrics.returnedOrders||0) + (metrics.failedOrders||0))} failed orders`}
+            />
+          </div>
+
+          {/* Advanced Stats Row */}
+          <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg flex flex-wrap justify-between gap-4">
+            <div className="text-center flex-1">
+              <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">ROI</p>
+              <p className={`text-xl font-bold ${metrics.roi > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{metrics.roi?.toFixed(2)}%</p>
+            </div>
+            <div className="w-px bg-white/10 hidden sm:block"></div>
+            <div className="text-center flex-1">
+              <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">CPA (Cost Per Acq.)</p>
+              <p className="text-xl font-bold text-white">{formatCurrency(metrics.cpa)}</p>
+            </div>
+            <div className="w-px bg-white/10 hidden sm:block"></div>
+            <div className="text-center flex-1">
+              <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">Profit / Order</p>
+              <p className={`text-xl font-bold ${metrics.profitPerOrder > 0 ? 'text-emerald-400' : 'text-red-400'}`}>{formatCurrency(metrics.profitPerOrder)}</p>
+            </div>
+             <div className="w-px bg-white/10 hidden sm:block"></div>
+            <div className="text-center flex-1">
+              <p className="text-gray-400 text-xs uppercase tracking-wider mb-1">Break-even Orders</p>
+              {/* Simplistic breakeven: Total fixed costs / profit per unit. Approximation. */}
+              <p className="text-xl font-bold text-white">
+                {metrics.profitPerOrder > 0 ? Math.ceil(metrics.totalAds / metrics.profitPerOrder) : 'N/A'}
+              </p>
+            </div>
+          </div>
+
+          {/* AI Insights Section */}
+          {insights.length > 0 && (
+            <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg no-print">
+              <h3 className="text-[#D4AF37] font-semibold mb-4 flex items-center gap-2">
+                <Info size={18} /> Zeelman AI Insights
+              </h3>
+              <div className="space-y-3">
+                {insights.map((insight, idx) => {
+                  const Icon = insight.icon;
+                  const bgClass = insight.type === 'danger' ? 'bg-red-500/10 border-red-500/30 text-red-400' :
+                                  insight.type === 'warning' ? 'bg-yellow-500/10 border-yellow-500/30 text-yellow-400' :
+                                  'bg-emerald-500/10 border-emerald-500/30 text-emerald-400';
+                  return (
+                    <div key={idx} className={`p-3 rounded-lg border flex items-start gap-3 ${bgClass}`}>
+                      <Icon size={18} className="mt-0.5 flex-shrink-0" />
+                      <p className="text-sm">{insight.text}</p>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Charts Area */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4">
+            {/* Expense Breakdown Pie Chart */}
+            <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg h-[300px]">
+               <h3 className="text-gray-300 font-medium text-sm mb-4 text-center">Expense Breakdown</h3>
+               <ResponsiveContainer width="100%" height="100%">
+                 <PieChart>
+                   <Pie
+                     data={[
+                       { name: 'COGS', value: metrics.cogs || 0 },
+                       { name: 'Marketing', value: metrics.totalAds || 0 },
+                       { name: 'Shipping', value: (metrics.totalShipping || 0) + (metrics.totalPackaging || 0) },
+                       { name: 'Platform/Fees', value: metrics.totalPlatformFees || 0 },
+                     ].filter(d => d.value > 0)}
+                     cx="50%" cy="45%"
+                     innerRadius={60}
+                     outerRadius={80}
+                     paddingAngle={5}
+                     dataKey="value"
+                   >
+                     {PIE_COLORS.map((color, index) => (
+                       <Cell key={`cell-${index}`} fill={color} />
+                     ))}
+                   </Pie>
+                   <RechartsTooltip formatter={(val) => formatCurrency(val)} contentStyle={{backgroundColor: '#0B0C10', borderColor: '#333', color: '#fff'}} />
+                   <Legend verticalAlign="bottom" height={36} wrapperStyle={{ fontSize: '12px', color: '#9CA3AF' }}/>
+                 </PieChart>
+               </ResponsiveContainer>
+            </div>
+
+            {/* Revenue vs Expense Bar Chart */}
+            <div className="bg-[#1F2833] rounded-xl border border-white/5 p-5 shadow-lg h-[300px]">
+               <h3 className="text-gray-300 font-medium text-sm mb-4 text-center">Profitability Overview</h3>
+               <ResponsiveContainer width="100%" height="100%">
+                 <BarChart data={[
+                   { name: 'Overview', Revenue: metrics.grossRevenue, Expenses: metrics.totalExpenses, Profit: metrics.netProfit > 0 ? metrics.netProfit : 0 }
+                 ]}>
+                   <CartesianGrid strokeDasharray="3 3" stroke="#333" vertical={false} />
+                   <XAxis dataKey="name" stroke="#9CA3AF" tick={{fontSize: 12}} />
+                   <YAxis stroke="#9CA3AF" tick={{fontSize: 12}} tickFormatter={(val) => `Rs${val/1000}k`} />
+                   <RechartsTooltip formatter={(val) => formatCurrency(val)} cursor={{fill: '#2A3441'}} contentStyle={{backgroundColor: '#0B0C10', borderColor: '#333', color: '#fff'}} />
+                   <Legend wrapperStyle={{ fontSize: '12px' }}/>
+                   <Bar dataKey="Revenue" fill="#3B82F6" radius={[4, 4, 0, 0]} />
+                   <Bar dataKey="Expenses" fill="#EF4444" radius={[4, 4, 0, 0]} />
+                   <Bar dataKey="Profit" fill="#10B981" radius={[4, 4, 0, 0]} />
+                 </BarChart>
+               </ResponsiveContainer>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderHistory = () => (
+    <div className="bg-[#1F2833] rounded-xl border border-white/5 p-6 shadow-lg min-h-[500px]">
+      <h2 className="text-xl font-bold text-white mb-6 border-b border-white/10 pb-4 flex items-center gap-2">
+        <History className="text-[#D4AF37]" /> Saved Calculations
+      </h2>
+      
+      {savedHistory.length === 0 ? (
+        <div className="text-center text-gray-500 py-12">
+          <Package size={48} className="mx-auto mb-4 opacity-20" />
+          <p>No saved history found.</p>
+          <p className="text-sm mt-2">Save a calculation from the dashboard to see it here.</p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="text-gray-400 text-sm border-b border-white/10">
+                <th className="pb-3 font-medium">Date</th>
+                <th className="pb-3 font-medium">Product</th>
+                <th className="pb-3 font-medium">Revenue</th>
+                <th className="pb-3 font-medium">Profit</th>
+                <th className="pb-3 font-medium">ROI</th>
+                <th className="pb-3 font-medium text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {savedHistory.map((item) => (
+                <tr key={item.id} className="border-b border-white/5 hover:bg-white/5 transition-colors">
+                  <td className="py-4 text-sm text-gray-300">
+                    {new Date(item.createdAt).toLocaleDateString()}
+                  </td>
+                  <td className="py-4 font-medium text-white">{item.productName}</td>
+                  <td className="py-4 text-gray-300">{formatCurrency(item.metrics?.grossRevenue)}</td>
+                  <td className={`py-4 font-bold ${item.metrics?.netProfit >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+                    {formatCurrency(item.metrics?.netProfit)}
+                  </td>
+                  <td className="py-4 text-gray-300">{item.metrics?.roi?.toFixed(1)}%</td>
+                  <td className="py-4 text-right">
+                    <button 
+                      onClick={() => loadFromHistory(item)}
+                      className="text-[#D4AF37] hover:bg-[#D4AF37]/10 p-2 rounded-lg transition-colors mr-2 inline-block"
+                      title="Load into Calculator"
+                    >
+                      <LayoutDashboard size={16} />
+                    </button>
+                    <button 
+                      onClick={() => handleDeleteHistory(item.id)}
+                      className="text-red-400 hover:bg-red-500/10 p-2 rounded-lg transition-colors inline-block"
+                      title="Delete Record"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#0B0C10] text-[#E0E6ED] font-sans selection:bg-[#D4AF37]/30">
+      
+      {/* Print-specific styles embedded */}
+      <style>{`
+        @media print {
+          body { background: white !important; color: black !important; }
+          .no-print { display: none !important; }
+          .bg-\\[\\#1F2833\\] { background: white !important; border: 1px solid #ccc !important; box-shadow: none !important; }
+          .text-white { color: black !important; }
+          .text-gray-400, .text-gray-300 { color: #555 !important; }
+          .print-grid { display: grid !important; grid-template-columns: repeat(2, 1fr) !important; page-break-inside: avoid; }
+        }
+      `}</style>
+
+      {/* Global Toast Notification */}
+      <Toast message={toast.msg} type={toast.type} onClose={() => setToast({msg:'', type:''})} />
+
+      {/* Navigation Bar */}
+      <nav className="sticky top-0 z-40 bg-[#0B0C10]/80 backdrop-blur-md border-b border-white/10 no-print">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="flex items-center justify-between h-16">
+            <div className="flex items-center gap-3">
+              <div className="bg-gradient-to-br from-[#D4AF37] to-[#AA8C2C] text-black p-2 rounded-lg font-bold">
+                <DollarSign size={24} />
+              </div>
+              <div>
+                <h1 className="text-xl font-bold text-white tracking-tight">ZEELMAN</h1>
+                <p className="text-[10px] text-[#D4AF37] tracking-widest uppercase -mt-1">P&L Analytics Engine</p>
+              </div>
+            </div>
+            
+            <div className="flex items-center gap-1 sm:gap-4">
+              <button 
+                onClick={() => setActiveTab('dashboard')}
+                className={`px-3 py-2 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'dashboard' ? 'bg-white/10 text-[#D4AF37]' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              >
+                <LayoutDashboard size={18} /> <span className="hidden sm:inline">Dashboard</span>
+              </button>
+              <button 
+                onClick={() => setActiveTab('history')}
+                className={`px-3 py-2 rounded-lg flex items-center gap-2 transition-all ${activeTab === 'history' ? 'bg-white/10 text-[#D4AF37]' : 'text-gray-400 hover:text-white hover:bg-white/5'}`}
+              >
+                <History size={18} /> <span className="hidden sm:inline">History</span>
+              </button>
+              
+              <div className="w-px h-6 bg-white/10 mx-2 hidden sm:block"></div>
+              
+              <div className="text-xs text-gray-500 hidden sm:flex items-center gap-2">
+                <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></div>
+                Live Sync
+              </div>
+            </div>
+          </div>
+        </div>
+      </nav>
+
+      {/* Main Content Area */}
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        
+        {/* Header Info (Print Only) */}
+        <div className="hidden print:block text-center mb-8">
+          <h1 className="text-3xl font-bold">Zeelman P&L Report</h1>
+          <p className="text-gray-500">Generated on {new Date().toLocaleDateString()}</p>
+          <p className="text-xl mt-4 font-semibold">Product: {formData.productName}</p>
+        </div>
+
+        {activeTab === 'dashboard' ? renderDashboard() : renderHistory()}
+      </main>
+
+    </div>
+  );
+}
